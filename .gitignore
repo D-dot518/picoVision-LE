@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+
+# Training outputs
+runs/
+runs_*/
+
+# Dataset folders (any folder with COCO annotations)
+**/train/_annotations.coco.json
+**/valid/_annotations.coco.json
+**/test/_annotations.coco.json
+data/
+
+# ncnn binary tools
+ncnn2table
+ncnn2int8
+ncnn2mem
+ncnnoptimize
+ncnnmerge
+caffe2ncnn
+darknet2ncnn
+mxnet2ncnn
+
+# Calibration and diagnostic outputs
+calib_list.txt
+diagnose_out.jpg
+
+# OS
+.DS_Store
+Thumbs.db
