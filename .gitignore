@@ -12,6 +12,7 @@ runs_*/
 **/valid/_annotations.coco.json
 **/test/_annotations.coco.json
 data/
+UA-DETRAC-DATASET-10K.coco/
 
 # ncnn binary tools
 ncnn2table
@@ -30,3 +31,9 @@ diagnose_out.jpg
 # OS
 .DS_Store
 Thumbs.db
+check0_base_optimize.onnx
+test.jpg:Zone.Identifier
+test.jpg
+lista_calibracao.txt
+dataset.txt
+detector.rknn

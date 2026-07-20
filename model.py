@@ -1,14 +1,25 @@
 """picoVision-LE — lightweight anchor-free detector for old-CPU deployment.
 
-Design choices driven by SSE4.2 / NEONv7 INT8 constraints:
-- Only 3x3 dense convs (group=1) and 1x1 convs.
+Target: ARM Cortex-A7 (ARMv7-A) / Cortex-A53 (ARMv8-A) at ~1 GHz, INT8.
+
+Design choices:
+- Dense 3x3 convs in the stem + first stage (raw-pixel / high-res feature
+  extraction is the most precision-sensitive; depthwise on 3 channels is
+  pointless).
+- DEPTHWISE-SEPARABLE blocks (3x3 depthwise + 1x1 pointwise) from stage 1 on.
+  On a 1 GHz A7 the dense 3x3 stack was the compute bottleneck; separating the
+  deep stages cuts their MACs ~6-8x. The 1x1 pointwise convs become the dominant
+  cost and run as an efficient GEMM (use_sgemm_convolution) even on ARMv7.
 - ReLU everywhere (folds into requantization for free).
-- No SE, no hard-swish, no depthwise separable.
-- Channel counts multiples of 8.
+- Channel counts multiples of 8 (good for NEON packing).
 - Linear box regression (no exp on the inference side).
 - Stride-16 single-scale head (no FPN -> no upsample/concat overhead).
 
-Total compute target: ~40 MOps at 320x320 input.
+Precision under INT8 is preserved by the QAT qconfig's SYMMETRIC PER-CHANNEL
+weight quantization (train.get_ncnn_qat_qconfig) — mandatory for depthwise convs.
+
+NOTE: this is an architecture change from the original all-dense design. Existing
+checkpoints will NOT load; retrain the FP + QAT stages (train.py).
 """
 import torch
 import torch.nn as nn
@@ -19,14 +30,17 @@ import config as C
 
 
 class ConvBNReLU(nn.Module):
-    """The only building block. Fuses to Conv+ReLU at INT8 deploy time."""
-    def __init__(self, in_ch, out_ch, k=3, s=1, p=None):
+    """The core building block. Fuses to Conv+ReLU at INT8 deploy time.
+
+    `groups=in_ch` turns this into a depthwise conv (used by DWSeparable).
+    """
+    def __init__(self, in_ch, out_ch, k=3, s=1, p=None, groups=1):
         super().__init__()
         if p is None:
             p = k // 2
         # bias=False because the BN absorbs it; after BN fusion the deployed
         # op is Conv2d with bias, which is what ncnn expects.
-        self.conv = nn.Conv2d(in_ch, out_ch, k, s, p, bias=False)
+        self.conv = nn.Conv2d(in_ch, out_ch, k, s, p, groups=groups, bias=False)
         self.bn = nn.BatchNorm2d(out_ch)
         self.act = nn.ReLU(inplace=True)
 
@@ -34,40 +48,71 @@ class ConvBNReLU(nn.Module):
         return self.act(self.bn(self.conv(x)))
 
     def fuse(self):
-        """Fuse conv+bn+relu in-place. Required before QAT prepare."""
+        """Fuse conv+bn+relu in-place. Required before QAT prepare.
+        fuse_modules handles depthwise (grouped) convs identically."""
         torch.ao.quantization.fuse_modules(
             self, [["conv", "bn", "act"]], inplace=True
         )
+
+
+class DWSeparable(nn.Module):
+    """Depthwise-separable block: 3x3 depthwise (does the stride) + 1x1 pointwise.
+
+    Built from two ConvBNReLU children, so fuse_model() fuses each of them via
+    the normal ConvBNReLU path — no special-casing needed for QAT/export.
+
+    MACs vs a dense 3x3 (in=out=C, HxW output):
+        dense:      H*W * C*C * 9
+        separable:  H*W * C*9  +  H*W * C*C   ≈ dense / 8  for C >= 32
+    """
+    def __init__(self, in_ch, out_ch, s=1):
+        super().__init__()
+        # Depthwise 3x3 — one filter per input channel; carries the stride.
+        self.dw = ConvBNReLU(in_ch, in_ch, k=3, s=s, groups=in_ch)
+        # Pointwise 1x1 — mixes channels and changes their count.
+        self.pw = ConvBNReLU(in_ch, out_ch, k=1, s=1)
+
+    def forward(self, x):
+        return self.pw(self.dw(x))
 
 
 class Backbone(nn.Module):
     """4-stage backbone reaching stride 16.
 
     Downsampling chain on 320x320 input:
-      stem      (s=2) -> 160x160   stride 2
-      stage 0   (s=2) -> 80x80     stride 4
-      stage 1   (s=2) -> 40x40     stride 8
-      stage 2   (s=2) -> 20x20     stride 16   <-- final feature map
-      stage 3   (s=1) -> 20x20     stride 16   (refinement, no downsample)
+      stem      (s=2) -> 160x160   stride 2    dense
+      stage 0   (s=2) -> 80x80     stride 4    dense
+      stage 1   (s=2) -> 40x40     stride 8    depthwise-separable
+      stage 2   (s=2) -> 20x20     stride 16   depthwise-separable  <-- final map
+      stage 3   (s=1) -> 20x20     stride 16   depthwise-separable  (refinement)
+
+    Stages with index >= C.SEPARABLE_FROM_STAGE use DWSeparable blocks.
     """
     def __init__(self, in_ch=C.INPUT_CHANNELS):
         super().__init__()
         chs = C.BACKBONE_CHANNELS  # [16, 32, 48, 96]
         blocks = C.BACKBONE_BLOCKS  # [1, 2, 3, 3]
 
-        # Stem: stride 2 -> 160x160
+        # Stem: stride 2 -> 160x160. Always dense (raw-pixel extraction).
         self.stem = ConvBNReLU(in_ch, chs[0], k=3, s=2)
 
         # 4 stages. First 3 stages downsample by 2; the 4th refines at stride 16.
         stages = []
         prev = chs[0]
         for i, (ch, n) in enumerate(zip(chs, blocks)):
+            separable = i >= C.SEPARABLE_FROM_STAGE
+
+            def block(cin, cout, s):
+                # Depthwise-separable for the deep stages, dense for the early ones.
+                return DWSeparable(cin, cout, s=s) if separable \
+                    else ConvBNReLU(cin, cout, k=3, s=s)
+
             stage_layers = []
             # Downsample on the first 3 stages, keep resolution on the 4th
             stride = 2 if i < 3 else 1
-            stage_layers.append(ConvBNReLU(prev, ch, k=3, s=stride))
+            stage_layers.append(block(prev, ch, stride))
             for _ in range(n - 1):
-                stage_layers.append(ConvBNReLU(ch, ch, k=3, s=1))
+                stage_layers.append(block(ch, ch, 1))
             stages.append(nn.Sequential(*stage_layers))
             prev = ch
         self.stages = nn.ModuleList(stages)

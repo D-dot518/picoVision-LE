@@ -1,18 +1,19 @@
 # picoVision-LE
 
-A compact, fast object detector designed for INT8 deployment on low-power CPUs (x86 SSE4.2, ARM NEONv7). **LE** stands for *Low End* — built to run efficiently on old hardware without sacrificing accuracy. Accepts any COCO-format dataset — classes are auto-detected from the annotation JSON.
+A compact, fast object detector designed for INT8 deployment on low-power CPUs (ARM Cortex-A7 / A53 at ~1 GHz, x86 SSE4.2). **LE** stands for *Low End* — built to run efficiently on old hardware without sacrificing accuracy. Accepts any COCO-format dataset — classes are auto-detected from the annotation JSON.
 
 > **Performance** — using the INT8 ncnn model via the provided inference engine, picoVision-LE achieves around **20 ms per frame** on an **RK3328** (ARM Cortex-A53) and on an **Intel Core i3 (2nd gen)**. Note: COCO mAP was not benchmarked because training was done on a 6 GB RTX 3050, which is too memory-constrained for the full COCO dataset. Accuracy on custom datasets is solid for a model of this size.
 
 ## Architecture
 
-- **Backbone**: 4-stage convolutional backbone, stride 16, channels `[16, 32, 48, 96]`
-- **Head**: Decoupled head with three branches — classification, regression (l/t/r/b), and objectness
+- **Backbone**: 4-stage convolutional backbone, stride 16, channels `[16, 32, 48, 96]`. The stem and stage 0 use dense 3×3 convs; **stages 1–3 use depthwise-separable blocks** (3×3 depthwise + 1×1 pointwise). This cuts the deep-stage MACs ~6–8× — roughly **2.5× less total compute** than the all-dense design — which is the main win on a 1 GHz Cortex-A7/A53. Set `SEPARABLE_FROM_STAGE` in `config.py` to shift the dense/separable boundary.
+- **Head**: Decoupled head with three branches — classification, regression (l/t/r/b), and objectness. Kept **dense** on purpose (localization quality is precision-sensitive).
 - **Detection style**: Anchor-free, FCOS-style center sampling
 - **Losses**: Sigmoid focal loss (classification) · GIoU (regression) · BCE (objectness)
-- **Training**: Two-stage — FP32 pretraining followed by QAT (Quantization-Aware Training)
-- **Deployment**: Exported to ncnn via PNNX for efficient INT8 CPU inference
-- **Target compute**: ~40 MOps at 320×320 input
+- **Training**: Two-stage — FP32 pretraining followed by QAT. The QAT qconfig uses **symmetric per-channel weight quantization**, which is what keeps the depthwise layers precise under INT8.
+- **Deployment**: Exported to ncnn (via PNNX) for INT8 CPU inference, and to RKNN for the RK3588 NPU.
+
+> **Note:** the depthwise-separable backbone is an architecture change from earlier all-dense checkpoints. Existing `.pt` checkpoints will not load — retrain the FP + QAT stages.
 
 ## Requirements
 
@@ -189,25 +190,47 @@ python test_model.py --webcam --show
 
 Class names are loaded automatically from `classes.json` next to the `.param` file.
 
-### Production engine (threaded)
+### Production engine — multiple concurrent camera streams
 
-`ncnn_engine.py` provides a thread-safe worker pool for concurrent inference in multi-threaded applications. It exposes `_frcnn_infer(frame)` which submits a frame and returns detections:
+Both engines (`ncnn_engine.py` for CPU, `infer_rknn.py` for the RK3588 NPU) expose the same async, multi-stream API built around a **fair, latest-frame-wins scheduler**:
+
+- Each camera uses a distinct `stream_id`. Only that camera's **newest** frame is kept — if frames arrive faster than they're processed, stale ones are dropped (their `Future` resolves to `[]`) so you never build a backlog on live video.
+- Streams are served **round-robin**, so a fast camera can't starve a slow one.
+- The ncnn engine shares one `Net` across a pool of `NCNN_WORKERS` threads (one single-threaded inference each — the right split for multi-camera throughput). The RKNN engine holds one `RKNNLite` context **per NPU core** (RK3588 has 3), running up to 3 inferences in parallel.
+
+**Async (non-blocking) — one camera per stream:**
 
 ```python
-from ncnn_engine import _frcnn_infer
+from ncnn_engine import NcnnDetector       # or: from infer_rknn import RknnDetector
 
-# frame: BGR numpy array (any resolution)
-detections = _frcnn_infer(frame)
-# Returns: [{'bbox': [x1, y1, x2, y2], 'score': float, 'cls_name': str}, ...]
+det = NcnnDetector()                        # RknnDetector("detector.rknn", "classes.json")
+
+def on_detections(stream_id, dets):
+    ...  # runs on a worker thread; keep it fast
+
+det.submit(frame, stream_id="cam-3", callback=on_detections)   # returns immediately
+# dets: [{'bbox': [x1, y1, x2, y2], 'score': float, 'cls_name': str}, ...]
 ```
 
-Override model paths via environment variables:
+**Blocking — safe to call concurrently from per-stream threads** (each call gets a unique internal id, so concurrent callers never drop one another):
+
+```python
+dets = det.infer(frame)                     # blocks for this frame's result
+
+# Legacy drop-in still works:
+from ncnn_engine import _frcnn_infer
+dets = _frcnn_infer(frame)
+```
+
+Override ncnn model paths / tuning via environment variables:
 
 ```bash
 export NCNN_PARAM_PATH=/path/to/detector_int8.param
 export NCNN_BIN_PATH=/path/to/detector_int8.bin
 export NCNN_CONF_THRESHOLD=0.35
 export NCNN_NMS_IOU=0.5
+export NCNN_WORKERS=4          # worker threads (default: CPU cores)
+export NCNN_INFER_THREADS=1    # threads per inference (raise only for single-stream latency)
 ```
 
 ## Project Structure
