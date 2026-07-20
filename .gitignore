@@ -4,7 +4,8 @@ __pycache__/
 *.pyo
 
 # Training outputs
-runs/
+runs/logs/
+runs/checkpoints/
 runs_*/
 
 # Dataset folders (any folder with COCO annotations)

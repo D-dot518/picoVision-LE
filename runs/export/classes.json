@@ -1,0 +1,12 @@
+{
+  "class_names": [
+    "bus",
+    "car",
+    "truck",
+    "van"
+  ],
+  "num_classes": 4,
+  "input_size": 320,
+  "input_channels": 3,
+  "stride": 16
+}
